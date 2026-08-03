@@ -163,6 +163,7 @@ import {
 } from "./app-shell";
 
 import { useAppExternalEvents } from "./use-app-external-events";
+import { useRoutineDispatch } from "./use-routine-dispatch";
 
 import { useAgentAttentionNotifications } from "./use-agent-attention-notifications";
 
@@ -1061,6 +1062,10 @@ export function App() {
     setActiveView,
     setAgentOrigin,
   });
+
+  // Runs due routines on the Hermes VM agent (via the Rust scheduler's dispatch
+  // event) instead of the local sidecar. No UI; mounted once here.
+  useRoutineDispatch();
 
   const companionScopedSessions = useCallback(async () => {
     const partition = getCurrentDataPartitionName();

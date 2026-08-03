@@ -515,6 +515,7 @@ export const hermesAgentRuntimeBindings: AgentRuntimeBindings = {
       title: input.title ?? "New chat",
       model: input.model,
       safetyMode: input.safetyMode,
+      source: input.source ?? "user",
     });
   },
   async renameSession(sessionId, title) {

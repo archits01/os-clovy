@@ -304,6 +304,9 @@ export type AgentRuntimeBindings = {
     model: string;
     safetyMode: AgentSafetyMode;
     profile?: string;
+    /** Marks how the session was created (e.g. "routine" for scheduled runs) so
+     * session/run-history views can classify it. Defaults to a user session. */
+    source?: string;
   }): Promise<AgentSessionDto>;
   renameSession(sessionId: string, title: string): Promise<AgentSessionDto>;
   branchSession?(sessionId: string, itemId: string): Promise<AgentSessionDto>;

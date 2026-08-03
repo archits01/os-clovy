@@ -7,9 +7,7 @@
 //! duplicate while the original claim is live.
 
 use crate::{
-    agent_runtime::{
-        AgentItemPayload, AgentRepository, AgentRuntimeHost, AgentSafetyMode, MessagePayload,
-    },
+    agent_runtime::{AgentRepository, AgentRuntimeHost, AgentSafetyMode},
     browser_broker::{BrowserBroker, RoutineBrowserGrant},
     commands::repositories,
     db::repositories::RoutineBrowserGrantRecord,
@@ -22,7 +20,15 @@ use serde_json::{json, Value};
 use sqlx::{query::query, query_scalar::query_scalar, row::Row, transaction::Transaction};
 use sqlx_sqlite::{Sqlite, SqlitePool};
 use std::path::PathBuf;
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State};
+
+/// Emitted when a routine is due (scheduled tick, connector trigger, or "Run
+/// now"). The frontend owns the Hermes gateway client, so it listens for this,
+/// creates a Hermes session on the user's VM, submits the routine prompt, and
+/// reports the terminal status back via `routine_report_run`. This is what makes
+/// routine RUNS execute on the same VM agent as interactive chat instead of the
+/// local `june-agent-runtime` sidecar.
+const ROUTINE_DISPATCH_EVENT: &str = "june://routine-dispatch";
 use uuid::Uuid;
 
 const CLAIM_STALE_AFTER_MINUTES: i64 = 10;
@@ -743,65 +749,41 @@ pub fn start_scheduler(app: &AppHandle) {
 /// approval-required tool in this set.
 pub async fn start_claim(
     app: &AppHandle,
-    host: &AgentRuntimeHost,
+    _host: &AgentRuntimeHost,
     pool: &SqlitePool,
     claim: Claim,
 ) -> Result<AgentRoutineRunDto, AppError> {
-    let repository = AgentRepository::new(pool.clone());
-    let session_id = Uuid::new_v4().to_string();
-    let workspace = routine_workspace(app, &session_id)?;
-    tokio::fs::create_dir_all(&workspace)
-        .await
-        .map_err(|error| AppError::new("routine_workspace_failed", error.to_string()))?;
     let timestamp = now();
-    let mut created_agent_run_id = None;
+    // Dispatch the run onto the user's Hermes VM agent (same brain as interactive
+    // chat) via the frontend bridge instead of the local sidecar: mark the run
+    // running, emit ROUTINE_DISPATCH_EVENT, and let the browser create a Hermes
+    // session, submit the prompt, and call `routine_report_run` to finalize.
     let started = async {
-        query("INSERT INTO agent_sessions (id, title, status, model, safety_mode, workspace_path, source, created_at, updated_at) VALUES (?, ?, 'idle', ?, ?, ?, 'routine', ?, ?)")
-            .bind(&session_id).bind(&claim.routine_name).bind(&claim.model).bind(claim.safety_mode.as_db()).bind(workspace.to_string_lossy().as_ref()).bind(&timestamp).bind(&timestamp).execute(pool).await.map_err(app_error)?;
-        let run = repository
-            .create_run(&session_id, &claim.model, Some("medium"))
+        query("UPDATE routine_runs SET status = 'running', started_at = COALESCE(started_at, ?), updated_at = ? WHERE id = ?")
+            .bind(&timestamp)
+            .bind(&timestamp)
+            .bind(&claim.routine_run_id)
+            .execute(pool)
             .await
             .map_err(app_error)?;
-        created_agent_run_id = Some(run.id.clone());
-        repository.append_item(&session_id, Some(&run.id), 0, &AgentItemPayload::UserMessage(MessagePayload { role: "user".into(), content: claim.prompt.clone(), attachments: vec![] }), Some(&format!("routine:{}", claim.routine_run_id))).await.map_err(app_error)?;
-        attach_run_mapping(pool, &claim.routine_run_id, &claim.token, &session_id, &run.id, &timestamp).await?;
-        host.ensure_started(app, repository.clone()).await?;
-        let workspace = workspace.to_string_lossy();
-        let request = UnattendedRunRequest {
-            run_id: &run.id,
-            routine_id: &claim.routine_id,
-            model: &claim.model,
-            safety_mode: claim.safety_mode,
-            workspace: workspace.as_ref(),
-            prompt: &claim.prompt,
-            enabled_toolsets: &claim.enabled_toolsets,
-        };
-        let params = unattended_run_params(app, &repository, &request).await?;
-        repository
-            .set_run_config(
-                &run.id,
-                &crate::agent_runtime::api::resumable_run_config(&params),
-            )
-            .await
-            .map_err(app_error)?;
-        host.request("run.start", &session_id, &run.id, params).await?;
-        Ok::<_, AppError>(run.id)
-    }.await;
+        app.emit(
+            ROUTINE_DISPATCH_EVENT,
+            serde_json::json!({
+                "routineRunId": claim.routine_run_id,
+                "routineId": claim.routine_id,
+                "claimToken": claim.token,
+                "name": claim.routine_name,
+                "prompt": claim.prompt,
+                "model": claim.model,
+                "safetyMode": claim.safety_mode.as_db(),
+                "enabledToolsets": claim.enabled_toolsets,
+            }),
+        )
+        .map_err(|error| AppError::new("routine_dispatch_emit_failed", error.to_string()))?;
+        Ok::<_, AppError>(())
+    }
+    .await;
     if let Err(error) = started {
-        if let Some(run_id) = created_agent_run_id.as_deref() {
-            if let Err(persist_error) = repository
-                .update_run_status(
-                    run_id,
-                    "failed",
-                    None,
-                    None,
-                    Some((&error.code, &error.message)),
-                )
-                .await
-            {
-                tracing::warn!(%persist_error, "failed to terminalize a routine agent run after dispatch failure");
-            }
-        }
         let next_run_at = next_run_after_dispatch_failure(&claim, Utc::now());
         let _ = query("UPDATE routine_runs SET status = 'failed', completed_at = ?, error_code = ?, error_message = ?, updated_at = ? WHERE id = ?")
             .bind(now()).bind(&error.code).bind(&error.message).bind(now()).bind(&claim.routine_run_id).execute(pool).await;
@@ -814,6 +796,53 @@ pub async fn start_claim(
         .into_iter()
         .find(|run| run.id == claim.routine_run_id)
         .ok_or_else(|| AppError::new("routine_run_missing", "Routine run was not persisted."))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReportRoutineRunRequest {
+    pub routine_run_id: String,
+    pub claim_token: String,
+    /// "completed" | "failed" | "cancelled" | "interrupted"
+    pub status: String,
+    /// The Hermes session the frontend ran this routine in, so run history and
+    /// "open this run" resolve to the real conversation on the VM.
+    pub session_id: Option<String>,
+    pub error_code: Option<String>,
+    pub error_message: Option<String>,
+}
+
+/// Frontend callback that finalizes a routine run once its Hermes session reaches
+/// a terminal state. Marks the run terminal, records the Hermes session id, then
+/// reuses `release_terminal_claims` to clear the claim and advance the schedule
+/// (repeat count + `next_run_at`) exactly as the local path did.
+#[tauri::command]
+pub async fn routine_report_run(
+    app: AppHandle,
+    request: ReportRoutineRunRequest,
+) -> Result<(), AppError> {
+    let pool = repositories(&app).await?.pool;
+    let timestamp = now();
+    let status = match request.status.as_str() {
+        "completed" | "cancelled" | "failed" | "interrupted" => request.status.as_str(),
+        _ => "failed",
+    };
+    let mut transaction = pool.begin().await.map_err(app_error)?;
+    query("UPDATE routine_runs SET status = ?, completed_at = ?, agent_session_id = COALESCE(?, agent_session_id), error_code = ?, error_message = ?, updated_at = ? WHERE id = ? AND claim_token = ?")
+        .bind(status)
+        .bind(&timestamp)
+        .bind(&request.session_id)
+        .bind(&request.error_code)
+        .bind(&request.error_message)
+        .bind(&timestamp)
+        .bind(&request.routine_run_id)
+        .bind(&request.claim_token)
+        .execute(&mut *transaction)
+        .await
+        .map_err(app_error)?;
+    release_terminal_claims(&mut transaction, &timestamp, None).await?;
+    transaction.commit().await.map_err(app_error)?;
+    Ok(())
 }
 
 fn next_run_after_dispatch_failure(claim: &Claim, after: DateTime<Utc>) -> Option<String> {

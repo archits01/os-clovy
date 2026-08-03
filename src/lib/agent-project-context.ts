@@ -65,14 +65,32 @@ function projectContextSignature(project: AgentProjectContext): string {
   ]);
 }
 
+/** A stable, VM-side workspace directory for a project. The agent runs on the
+ * per-user Hermes VM, so a project's working area must live on THAT machine — the
+ * old "linked local folder" hint pointed the agent at a path it can't reach. The
+ * slug is derived from the name for readability; it re-derives when the project is
+ * renamed (the signature keys on name, so the block re-injects with the new dir). */
+function projectWorkspaceDir(project: AgentProjectContext): string {
+  const slug = project.name
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+  return `~/projects/${slug || project.id.slice(0, 8)}`;
+}
+
 function renderProjectContext(project: AgentProjectContext): string {
-  const localPath = sanitizeContextPayload(project.localPath?.trim() ?? "").replace(/\n/g, " ");
-  const linkedFolderContext = localPath
-    ? `Linked local folder: ${localPath}\nUse this as the primary working folder for this project. Respect the session's current file access mode.`
-    : "";
+  // Give the project a working directory ON THE VM so project files persist across
+  // that project's sessions (the agent operates on the remote machine, not this one).
+  const workspaceDir = projectWorkspaceDir(project);
+  const workspaceContext =
+    `Project workspace: ${workspaceDir}\n` +
+    `Use this directory on your computer as the working folder for this project; ` +
+    `create it if needed when you save files, and keep this project's work there. ` +
+    `Respect the session's current file access mode.`;
   const instructions =
     sanitizeContextPayload(
-      [linkedFolderContext, project.instructions?.trim() ?? ""].filter(Boolean).join("\n\n"),
+      [workspaceContext, project.instructions?.trim() ?? ""].filter(Boolean).join("\n\n"),
     ) || "(none)";
   const name = sanitizeContextPayload(project.name).replace(/\n/g, " ");
   return [
