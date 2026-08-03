@@ -40,6 +40,10 @@ describe("agent project context", () => {
         "project_id: project-1\n" +
         "project: Launch\n" +
         "instructions:\n" +
+        "Project workspace: ~/projects/launch\n" +
+        "Use this directory on your computer as the working folder for this project; " +
+        "create it if needed when you save files, and keep this project's work there. " +
+        "Respect the session's current file access mode.\n\n" +
         "Prefer concise updates.\n" +
         "[/June project context]\n\n" +
         "What changed?",
@@ -79,19 +83,36 @@ describe("agent project context", () => {
     );
 
     expect(changed.injected).toBe(true);
-    expect(changed.text).toContain("instructions:\nUse primary sources.");
+    expect(changed.text).toContain("Use primary sources.");
   });
 
-  it("adds a linked local folder to the hidden project context", () => {
+  it("points the agent at a VM-side workspace, not the (unreachable) local path", () => {
+    // The agent runs on the per-user Hermes VM, so a project's working area must
+    // live on that machine. A stable ~/projects/<slug> dir replaces the old
+    // "linked local folder" hint, which pointed the VM agent at a path it can't see.
     const linked = prepareProjectPrompt(
       "Inspect the repository",
       { ...project, localPath: "/Users/alex/code/launch" },
       undefined,
     );
 
-    expect(linked.text).toContain("Linked local folder: /Users/alex/code/launch");
-    expect(linked.text).toContain("Use this as the primary working folder for this project.");
+    expect(linked.text).toContain("Project workspace: ~/projects/launch");
+    expect(linked.text).not.toContain("Linked local folder");
+    expect(linked.text).not.toContain("/Users/alex/code/launch");
     expect(stripProjectContext(linked.text)).toBe("Inspect the repository");
+  });
+
+  it("derives the VM workspace slug from the project name", () => {
+    const spaced = prepareProjectPrompt(
+      "Go",
+      { id: "p2", name: "Q3 Growth Plan!" },
+      undefined,
+    );
+    expect(spaced.text).toContain("Project workspace: ~/projects/q3-growth-plan");
+
+    // A name with no slug-able characters falls back to a short id.
+    const symbolic = prepareProjectPrompt("Go", { id: "abcdef1234", name: "***" }, undefined);
+    expect(symbolic.text).toContain("Project workspace: ~/projects/abcdef12");
   });
 
   it("does not inject for a session outside a project", () => {
