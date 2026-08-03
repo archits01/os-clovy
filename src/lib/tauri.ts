@@ -1,4 +1,4 @@
-import { Channel, convertFileSrc, invoke } from "@tauri-apps/api/core";
+import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import type {
   AgentArtifactDto,
   AgentInterruptionDto,
@@ -13,6 +13,7 @@ import type {
 } from "./agent-runtime-contract";
 import { parseDictationHelperEvent } from "./dictation-events";
 import { juneHomeProfileRemovalPlan, reconcileJuneHomeProfileRemoval } from "./june-home";
+import { hermesAgentRuntimeBindings, hermesHomeChat } from "./gateway/hermes-bindings";
 
 // Re-exported so modules that build their own command calls route through the
 // same `invoke` as the rest of the app's bindings.
@@ -62,28 +63,27 @@ export async function setJunePersona(request: Omit<JunePersonaSettings, "schemaV
 }
 
 /** Lightweight private conversation path for Home. Concrete work is returned
- * as a structured handoff and continues in a normal June agent session. */
+ * as a structured handoff and continues in a normal June agent session.
+ *
+ * oc-desktop: routed through the same Hermes VM agent as sessions (via a
+ * dedicated per-profile "home" Hermes session in `hermesHomeChat`) instead of
+ * June's cloud `june_home_chat`. The `task` auto-handoff is deferred for now, so
+ * this returns conversational `content` only; the focused sessions a handoff
+ * would spawn already run on Hermes via `agentRuntimeBindings`. */
 export async function juneHomeChat(
   messages: JuneHomeChatMessage[],
   options: JuneHomeChatOptions = {},
-) {
-  const onEvent = new Channel<{ event: "delta"; data: { content: string } }>();
-  onEvent.onmessage = (event) => {
-    if (event.event === "delta") options.onDelta?.(event.data.content);
-  };
-  return invoke<JuneHomeChatResponse>("june_home_chat", {
-    request: {
-      profile: options.profile,
-      ...(options.historyContext ? { historyContext: options.historyContext } : {}),
-      messages,
-    },
-    onEvent,
+): Promise<JuneHomeChatResponse> {
+  return hermesHomeChat(messages, {
+    ...(options.profile ? { profile: options.profile } : {}),
+    ...(options.historyContext ? { historyContext: options.historyContext } : {}),
+    ...(options.onDelta ? { onDelta: options.onDelta } : {}),
   });
 }
 
 /** June-owned agent runtime command surface. Keep command spelling here so UI
  * code never depends on native transport details. */
-export const agentRuntimeBindings: AgentRuntimeBindings = {
+export const tauriAgentRuntimeBindings: AgentRuntimeBindings = {
   listSessions: () => invoke<AgentSessionDto[]>("list_agent_sessions"),
   getSession: (sessionId) => invoke<AgentSessionDto>("get_agent_session", { sessionId }),
   getLatestRun: (sessionId) => invoke<AgentRunDto | null>("get_latest_agent_run", { sessionId }),
@@ -114,6 +114,11 @@ export const agentRuntimeBindings: AgentRuntimeBindings = {
   setSkillEnabled: (skillId, enabled) =>
     invoke<AgentSkillDto>("set_agent_skill_enabled", { request: { skillId, enabled } }),
 };
+
+// oc-desktop: drive the chat UI with the Hermes VM agent (via the gateway
+// adapter) instead of June's local agent-runtime. Single swap — the whole
+// AgentRuntime UI flips here; `tauriAgentRuntimeBindings` stays for reference.
+export const agentRuntimeBindings: AgentRuntimeBindings = hermesAgentRuntimeBindings;
 
 export const listAgentSessions = agentRuntimeBindings.listSessions;
 export const getAgentSession = agentRuntimeBindings.getSession;
@@ -1310,33 +1315,48 @@ export type ReferralSummary = {
   availableMonths: number;
 };
 
+// oc-desktop: June's account layer is repointed to OpenComputer auth (oc_auth.rs),
+// mirroring the `agentRuntimeBindings = hermesAgentRuntimeBindings` swap below.
+// The OC status commands respect OS_JUNE_LOCAL_DEV (returning June's own
+// "Local developer" stub), so the no-login dev toggle is preserved unchanged.
+// Original `os_accounts_*` bodies are kept inline (commented) for reference and
+// reversibility — nothing is removed.
 export async function osAccountsStatus() {
-  return invoke<AccountStatus>("os_accounts_status");
+  // return invoke<AccountStatus>("os_accounts_status");
+  return invoke<AccountStatus>("oc_account_status");
 }
 
 /** Keychain-only status with no network I/O — the launch fast-path so first
  * paint doesn't block on the account snapshot. User/balance stay unknown until
  * the full `osAccountsStatus` lands. */
 export async function osAccountsStatusLocal() {
-  return invoke<AccountStatus>("os_accounts_status_local");
+  // return invoke<AccountStatus>("os_accounts_status_local");
+  return invoke<AccountStatus>("oc_account_status_local");
 }
 
 export async function osAccountsLogin() {
-  return invoke<AccountStatus>("os_accounts_login");
+  // return invoke<AccountStatus>("os_accounts_login");
+  // Drive the OC system-browser handoff, then return the mapped signed-in status.
+  await invoke("oc_login");
+  return invoke<AccountStatus>("oc_account_status");
 }
 
 export async function osAccountsCancelLogin() {
-  return invoke<void>("os_accounts_cancel_login");
+  // return invoke<void>("os_accounts_cancel_login");
+  // Aborts the in-flight oc_login so its promise rejects and SignInStep resets.
+  return invoke<void>("oc_cancel_login");
 }
 
 export type AccountsLogoutOptions = {
   clearBrowserSession?: boolean;
 };
 
-export async function osAccountsLogout(options: AccountsLogoutOptions = {}) {
-  return invoke<void>("os_accounts_logout", {
-    request: { clearBrowserSession: options.clearBrowserSession ?? false },
-  });
+export async function osAccountsLogout(_options: AccountsLogoutOptions = {}) {
+  // return invoke<void>("os_accounts_logout", {
+  //   request: { clearBrowserSession: options.clearBrowserSession ?? false },
+  // });
+  // OC session is Keychain-only — no embedded browser session to clear.
+  return invoke<void>("oc_logout");
 }
 
 /** Persist an explicit Avatar v1 selection on the signed-in OS Accounts User. */

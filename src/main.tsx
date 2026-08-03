@@ -10,6 +10,7 @@ import { initBrand } from "./lib/brand";
 import { initFontScale, installFontScaleShortcuts } from "./lib/font-scale";
 import { installExternalLinkOpener } from "./lib/external-links";
 import { initializeExperimentalFlags } from "./lib/experimental-flags";
+import { initOcAuth } from "./lib/oc-auth";
 import { isMacLikePlatform, isWindowsPlatform } from "./lib/platform";
 import {
   prefetchRemainingWorkspacesAfterPaint,
@@ -32,6 +33,7 @@ if (import.meta.env.DEV) {
 
 initTheme();
 initBrand();
+initOcAuth();
 initFontScale();
 installFontScaleShortcuts();
 installExternalLinkOpener();

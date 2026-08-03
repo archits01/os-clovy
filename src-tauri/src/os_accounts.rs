@@ -491,7 +491,7 @@ fn normalize_local_dev_user_id(value: &str) -> String {
     }
 }
 
-fn local_dev_account_status() -> AccountStatus {
+pub(crate) fn local_dev_account_status() -> AccountStatus {
     AccountStatus {
         signed_in: true,
         configured: true,

@@ -33,6 +33,7 @@ mod note_audio_export;
 mod note_save_flush;
 pub mod notifications;
 pub mod obsidian;
+pub mod oc_auth;
 pub mod os_accounts;
 pub mod p3a;
 pub mod providers;
@@ -370,6 +371,13 @@ pub fn run() {
             p3a::p3a_question_catalog,
             p3a::set_p3a_enabled,
             p3a::p3a_record,
+            oc_auth::oc_login,
+            oc_auth::oc_cancel_login,
+            oc_auth::oc_status,
+            oc_auth::oc_access_token,
+            oc_auth::oc_logout,
+            oc_auth::oc_account_status,
+            oc_auth::oc_account_status_local,
             os_accounts::os_accounts_status,
             os_accounts::os_accounts_status_local,
             os_accounts::os_accounts_login,
