@@ -11,7 +11,7 @@
 
 use crate::domain::types::AppError;
 use serde::{Deserialize, Serialize};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -216,10 +216,29 @@ async fn refresh(session: &StoredSession) -> Result<StoredSession, AppError> {
         .send()
         .await
         .map_err(|e| AppError::new("oc_refresh_net", e.to_string()))?;
-    let data: serde_json::Value = resp
-        .json()
-        .await
-        .map_err(|e| AppError::new("oc_refresh_parse", e.to_string()))?;
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    // Classify the failure so callers can tell "the session is dead" from "the
+    // network hiccuped." Supabase rejects an invalid / expired / already-used
+    // refresh token with 400 or 401 (invalid_grant) — that is TERMINAL, the stored
+    // session cannot be revived. A 5xx, a transport error (mapped above), or a
+    // malformed body is TRANSIENT: keep the session and let a later check retry.
+    // Collapsing both into "signed out" is exactly what bounced the user to the
+    // gate over a blip, so we keep them distinct via the error code.
+    if status.as_u16() == 400 || status.as_u16() == 401 {
+        return Err(AppError::new(
+            "oc_refresh_invalid",
+            format!("refresh token rejected (HTTP {})", status.as_u16()),
+        ));
+    }
+    if !status.is_success() {
+        return Err(AppError::new(
+            "oc_refresh_http",
+            format!("refresh failed (HTTP {})", status.as_u16()),
+        ));
+    }
+    let data: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| AppError::new("oc_refresh_parse", e.to_string()))?;
     let access_token = data
         .get("access_token")
         .and_then(|v| v.as_str())
@@ -240,15 +259,34 @@ async fn refresh(session: &StoredSession) -> Result<StoredSession, AppError> {
     Ok(next)
 }
 
+/// Serializes token refreshes so overlapping auth checks (e.g. several rapid
+/// window reloads all landing on a just-expired access token) share ONE refresh
+/// instead of each POSTing the stored Supabase refresh token. Supabase rotates
+/// refresh tokens and treats them as single-use, so concurrent refreshes
+/// invalidate one another and can strand the session signed-out even though the
+/// user never logged out. One in-flight refresh at a time avoids that.
+fn refresh_gate() -> &'static tokio::sync::Mutex<()> {
+    static GATE: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    GATE.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
 /// Returns a session with a non-expired access token, refreshing if needed.
 async fn valid_session() -> Result<StoredSession, AppError> {
     crate::os_accounts::load_local_env();
     let session = load().ok_or_else(|| AppError::new("oc_not_signed_in", "Not signed in."))?;
     if session.expires_at - now_secs() > 60 {
-        Ok(session)
-    } else {
-        refresh(&session).await
+        return Ok(session);
     }
+    // Single-flight: hold the gate across the network refresh. A caller that was
+    // waiting re-loads afterward (double-checked) and finds the token already
+    // rotated by the winner, so it returns the fresh session without spending
+    // the refresh token a second time.
+    let _gate = refresh_gate().lock().await;
+    let session = load().ok_or_else(|| AppError::new("oc_not_signed_in", "Not signed in."))?;
+    if session.expires_at - now_secs() > 60 {
+        return Ok(session);
+    }
+    refresh(&session).await
 }
 
 // --- commands -----------------------------------------------------------------
@@ -313,6 +351,47 @@ pub async fn oc_access_token() -> Result<String, AppError> {
 pub async fn oc_logout() -> Result<(), AppError> {
     clear();
     Ok(())
+}
+
+/// Mint the VM desktop VNC token (`{ wsUrl, capability, ... }`) from the
+/// oc-workspace BFF, in Rust so it isn't subject to the webview's cross-origin
+/// CORS (a browser `fetch` from the Tauri app to the :3000 BFF is blocked; the
+/// gateway WS isn't CORS-gated, which is why chat works but this didn't). The
+/// Computer panel `invoke`s this instead of fetching. Mirrors VncViewer's
+/// original two-step: warm-up `/api/oc/instance` (auto-promotes
+/// provisioning→running), then `/api/oc/instance/desktop`.
+#[tauri::command]
+pub async fn oc_desktop_token() -> Result<serde_json::Value, AppError> {
+    let session = valid_session().await?;
+    let bearer = format!("Bearer {}", session.access_token);
+    let origin = oc_origin();
+    let client = reqwest::Client::new();
+
+    // Warm-up — the promotion side effect is what we want; ignore the response.
+    let _ = client
+        .get(format!("{}/api/oc/instance", origin))
+        .header("Authorization", &bearer)
+        .send()
+        .await;
+
+    let resp = client
+        .get(format!("{}/api/oc/instance/desktop", origin))
+        .header("Authorization", &bearer)
+        .send()
+        .await
+        .map_err(|e| AppError::new("oc_desktop_net", e.to_string()))?;
+    let status = resp.status();
+    let body = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        // Surface the service-api message (e.g. "instance not running").
+        let msg = serde_json::from_str::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_string))
+            .unwrap_or_else(|| format!("Desktop unavailable (HTTP {})", status.as_u16()));
+        return Err(AppError::new("oc_desktop_unavailable", msg));
+    }
+    serde_json::from_str::<serde_json::Value>(&body)
+        .map_err(|e| AppError::new("oc_desktop_parse", e.to_string()))
 }
 
 // --- June account bridge (Stage 1: identity) ----------------------------------
@@ -384,17 +463,32 @@ pub async fn oc_account_status() -> Result<crate::os_accounts::AccountStatus, Ap
     if crate::os_accounts::local_dev_enabled() {
         return Ok(crate::os_accounts::local_dev_account_status());
     }
-    Ok(map_status(valid_session().await.ok()))
+    match valid_session().await {
+        Ok(session) => Ok(map_status(Some(session))),
+        // Only a DEFINITIVE rejection of the refresh token (invalid_grant) signs the
+        // user out — the session genuinely can't be revived.
+        Err(e) if e.code == "oc_refresh_invalid" => {
+            clear();
+            Ok(map_status(None))
+        }
+        // Otherwise: either there's no session (load() -> None -> signed out), or a
+        // TRANSIENT failure (network / 5xx) hit while a session still exists. In the
+        // latter case keep the user signed in on their last-known identity and let a
+        // later check refresh — a blip must never bounce them to the sign-in gate.
+        Err(_) => Ok(map_status(load())),
+    }
 }
 
-/// Keychain-only fast path (no network/refresh) for first paint. A ~expired
-/// token reads as signed-out; the full `oc_account_status` reconciles right after.
+/// Keychain-only fast path (no network/refresh) for first paint. Optimistic: a
+/// stored session reads as signed-in even if its access token has expired, because
+/// the refresh token can revive it. The full `oc_account_status` reconciles right
+/// after and is the ONLY path that signs out (and only on a definitive rejection).
+/// This removes the launch gate-flash for healthy-but-expired sessions.
 #[tauri::command]
 pub async fn oc_account_status_local() -> Result<crate::os_accounts::AccountStatus, AppError> {
     if crate::os_accounts::local_dev_enabled() {
         return Ok(crate::os_accounts::local_dev_account_status());
     }
     crate::os_accounts::load_local_env();
-    let session = load().filter(|s| s.expires_at - now_secs() > 60);
-    Ok(map_status(session))
+    Ok(map_status(load()))
 }

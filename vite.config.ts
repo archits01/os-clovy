@@ -26,6 +26,12 @@ export default defineConfig({
     },
   },
   envPrefix: ["VITE_", "TAURI_"],
+  optimizeDeps: {
+    // @novnc/novnc (Computer panel VNC client) ships top-level await; Vite's
+    // dep pre-bundler defaults to a conservative target that rejects TLA. Match
+    // the build target so esbuild pre-bundling allows it.
+    esbuildOptions: { target: "es2022" },
+  },
   build: {
     target: "es2022",
     minify: !process.env.TAURI_DEBUG,

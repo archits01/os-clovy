@@ -184,20 +184,23 @@ export function applyAgentRuntimeEvent(
       }
       break;
     case "message.delta":
-      next.items = appendTextDelta(next.items, event, "message");
+      // The answer is streaming now → any reasoning block is done; collapse it.
+      next.items = completeStreamingReasoning(appendTextDelta(next.items, event, "message"));
       break;
     case "message.completed":
-      next.items = upsertItem(next.items, {
-        id: event.data.itemId,
-        sessionId: event.sessionId,
-        runId: event.runId,
-        sequence: event.sequence,
-        createdAt: event.data.createdAt,
-        kind: "message",
-        role: event.data.role,
-        text: event.data.text,
-        status: "complete",
-      });
+      next.items = completeStreamingReasoning(
+        upsertItem(next.items, {
+          id: event.data.itemId,
+          sessionId: event.sessionId,
+          runId: event.runId,
+          sequence: event.sequence,
+          createdAt: event.data.createdAt,
+          kind: "message",
+          role: event.data.role,
+          text: event.data.text,
+          status: "complete",
+        }),
+      );
       break;
     case "reasoning.delta":
       next.items = appendTextDelta(next.items, event, "reasoning");
@@ -281,6 +284,7 @@ export function applyAgentRuntimeEvent(
           completedAt: event.data.completedAt,
         };
       }
+      next.items = finalizeRunItems(next.items);
       break;
     case "run.failed":
       if (next.run) {
@@ -291,6 +295,7 @@ export function applyAgentRuntimeEvent(
           error: event.data.message,
         };
       }
+      next.items = finalizeRunItems(next.items);
       next.items = upsertItem(next.items, {
         id: `error:${event.eventId}`,
         sessionId: event.sessionId,
@@ -584,6 +589,32 @@ function itemIsRunning(item: AgentItemDto) {
     ((item.kind === "message" || item.kind === "reasoning") && item.status === "streaming") ||
     (item.kind === "tool_call" && item.status === "running")
   );
+}
+
+/** Once the assistant's answer starts streaming, any reasoning block is done —
+ * flip streaming reasoning items to complete so the "Thinking" header collapses
+ * to "Thought" instead of shimmering forever. (The gateway stream has no
+ * dedicated reasoning-completion event, so we infer it from the answer.) */
+function completeStreamingReasoning(items: AgentItemDto[]): AgentItemDto[] {
+  return items.map((item) =>
+    item.kind === "reasoning" && item.status === "streaming"
+      ? { ...item, status: "complete" }
+      : item,
+  );
+}
+
+/** When a run ends, nothing should remain streaming/running — finalize any
+ * message/reasoning/tool_call left mid-flight so the UI settles. */
+function finalizeRunItems(items: AgentItemDto[]): AgentItemDto[] {
+  return items.map((item) => {
+    if ((item.kind === "message" || item.kind === "reasoning") && item.status === "streaming") {
+      return { ...item, status: "complete" };
+    }
+    if (item.kind === "tool_call" && item.status === "running") {
+      return { ...item, status: "complete" };
+    }
+    return item;
+  });
 }
 
 function readableValue(value: unknown) {

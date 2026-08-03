@@ -376,6 +376,7 @@ pub fn run() {
             oc_auth::oc_status,
             oc_auth::oc_access_token,
             oc_auth::oc_logout,
+            oc_auth::oc_desktop_token,
             oc_auth::oc_account_status,
             oc_auth::oc_account_status_local,
             os_accounts::os_accounts_status,

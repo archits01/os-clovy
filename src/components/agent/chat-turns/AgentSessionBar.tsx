@@ -1,4 +1,5 @@
 import { IconDotGrid1x3Horizontal } from "central-icons/IconDotGrid1x3Horizontal";
+import { IconComputerUse } from "central-icons/IconComputerUse";
 import { IconFiles } from "central-icons/IconFiles";
 import { IconFolderAddRight } from "central-icons/IconFolderAddRight";
 import { IconMoveFolder } from "central-icons/IconMoveFolder";
@@ -29,9 +30,11 @@ export function AgentSessionBar({
   shareUrl,
   artifactCount = 0,
   artifactsOpen = false,
+  computerOpen = false,
   inProject = false,
   projectContext,
   onToggleArtifacts,
+  onToggleComputer,
   onRename,
   onShare,
   onUsage,
@@ -46,9 +49,11 @@ export function AgentSessionBar({
   shareUrl?: string;
   artifactCount?: number;
   artifactsOpen?: boolean;
+  computerOpen?: boolean;
   inProject?: boolean;
   projectContext?: AgentProjectContext;
   onToggleArtifacts?: () => void;
+  onToggleComputer?: () => void;
   onRename?: (title: string) => void;
   /** Opens the private-sharing dialog for this session (JUN-308). */
   onShare?: () => void;
@@ -171,6 +176,18 @@ export function AgentSessionBar({
           </button>
         ) : null}
         {fullMode ? <UnrestrictedBadge /> : null}
+        {onToggleComputer ? (
+          <button
+            type="button"
+            className="agent-session-files agent-session-computer"
+            aria-label="Computer"
+            title="Computer"
+            aria-pressed={computerOpen}
+            onClick={onToggleComputer}
+          >
+            <IconComputerUse size={14} />
+          </button>
+        ) : null}
         {onToggleArtifacts && artifactCount > 0 ? (
           <button
             type="button"

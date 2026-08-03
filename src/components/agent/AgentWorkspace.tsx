@@ -107,6 +107,7 @@ import {
   type AgentArtifact,
   type AgentArtifactPanelState,
 } from "./chat-turns/AgentArtifactPanel";
+import { ComputerPanel } from "../../sections/computer/ComputerPanel";
 import { AgentSessionBar } from "./chat-turns/AgentSessionBar";
 import { AgentThinking } from "./AgentThinking";
 import {
@@ -331,6 +332,9 @@ export function AgentWorkspace({
   const [hydratedSelectionId, setHydratedSelectionId] = useState<string>();
   const [artifacts, setArtifacts] = useState<AgentArtifactDto[]>([]);
   const [artifactPanel, setArtifactPanel] = useState<AgentArtifactPanelState | null>(null);
+  // The live VM desktop panel shares the right dock with Files (mutually
+  // exclusive) — see the render + session-bar toggle below.
+  const [computerOpen, setComputerOpen] = useState(false);
   const [shareOpen, setShareOpen] = useState(false);
   const [shareUrl, setShareUrl] = useState<string>();
   const [usageOpen, setUsageOpen] = useState(false);
@@ -653,7 +657,19 @@ export function AgentWorkspace({
         agentRuntimeBindings.listArtifacts(sessionId),
         agentRuntimeBindings.getLatestRun?.(sessionId) ?? Promise.resolve(null),
       ]);
-      if (selectedIdRef.current !== sessionId || hydrationRequestRef.current !== requestId) {
+      // Cancel superseded hydrations using the monotonic hydration token only.
+      // We deliberately do NOT gate on `selectedIdRef.current === sessionId`
+      // here: `selectedIdRef` is re-synced from `selectedId` state on every
+      // render (`selectedIdRef.current = selectedId`), so a background re-render
+      // (e.g. the Home session's event stream driving refreshSessions) that
+      // lands between this selection effect's imperative ref write and React
+      // committing setSelectedId can momentarily revert the ref to the
+      // previously-selected session. Gating on the ref there made a freshly
+      // requested hydrate bail and left the chat body showing the prior
+      // session's turns under the new session's header. `hydrationRequestRef`
+      // is written only at the top of hydrate() and in startNewSession(), so it
+      // is immune to that render race while still cancelling stale hydrations.
+      if (hydrationRequestRef.current !== requestId) {
         return;
       }
       setProjection((current) =>
@@ -694,6 +710,9 @@ export function AgentWorkspace({
         const selected = selectedIdRef.current;
         if (!homeMode || !selected || next.some((session) => session.id === selected)) return;
         forgetJuneHomeStoredSessionId(getCurrentDataPartitionName(), selected);
+        // Invalidate any in-flight hydrate so it can't repaint this cleared view
+        // (hydrate now cancels solely on this token — see the guard there).
+        hydrationRequestRef.current = undefined;
         selectedIdRef.current = undefined;
         setSelectedId(undefined);
         setNewSessionMode(true);
@@ -1130,20 +1149,26 @@ export function AgentWorkspace({
 
   useLayoutEffect(() => {
     const shell = document.querySelector(".app-shell");
-    shell?.classList.toggle("app-shell-artifact-panel-open", artifactPanel !== null);
+    // Computer + Files share the same right dock, so the reserve-space class is
+    // on whenever either is open.
+    shell?.classList.toggle(
+      "app-shell-artifact-panel-open",
+      artifactPanel !== null || computerOpen,
+    );
     return () => shell?.classList.remove("app-shell-artifact-panel-open");
-  }, [artifactPanel]);
+  }, [artifactPanel, computerOpen]);
 
   useEffect(() => {
-    if (!artifactPanel) return;
+    if (!artifactPanel && !computerOpen) return;
     const onKey = (event: KeyboardEvent) => {
       if (event.key === "Escape" && !event.defaultPrevented) {
         setArtifactPanel(null);
+        setComputerOpen(false);
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [artifactPanel]);
+  }, [artifactPanel, computerOpen]);
 
   async function submit(event?: FormEvent) {
     event?.preventDefault();
@@ -2024,6 +2049,10 @@ export function AgentWorkspace({
       delete next[selectedId];
       return next;
     });
+    // Invalidate any in-flight hydrate so a late resolve can't repaint the
+    // just-deleted session (hydrate cancels solely on this token).
+    hydrationRequestRef.current = undefined;
+    selectedIdRef.current = undefined;
     setSelectedId(undefined);
     setProjection(createAgentRuntimeProjection());
     setArtifacts([]);
@@ -2232,6 +2261,7 @@ export function AgentWorkspace({
         aria-label={homeMode ? "Home" : "Session"}
         data-hero={heroMode ? "true" : undefined}
         data-home={homeMode ? "true" : undefined}
+        data-artifact-panel={artifactPanel !== null || computerOpen ? "open" : undefined}
       >
         {!heroMode && !homeMode ? (
           <AgentSessionBar
@@ -2242,7 +2272,19 @@ export function AgentWorkspace({
             artifactsOpen={artifactPanel !== null}
             onToggleArtifacts={
               sessionActionsAvailable
-                ? () => setArtifactPanel((current) => (current ? null : { view: "list" }))
+                ? () => {
+                    setComputerOpen(false);
+                    setArtifactPanel((current) => (current ? null : { view: "list" }));
+                  }
+                : undefined
+            }
+            computerOpen={computerOpen}
+            onToggleComputer={
+              sessionActionsAvailable
+                ? () => {
+                    setArtifactPanel(null);
+                    setComputerOpen((current) => !current);
+                  }
                 : undefined
             }
             inProject={sessionInProject}
@@ -2515,7 +2557,9 @@ export function AgentWorkspace({
           </div>
         )}
       </section>
-      {artifactPanel ? (
+      {computerOpen ? (
+        <ComputerPanel onClose={() => setComputerOpen(false)} />
+      ) : artifactPanel ? (
         <AgentArtifactPanel
           artifacts={renderedArtifacts}
           state={artifactPanel}
